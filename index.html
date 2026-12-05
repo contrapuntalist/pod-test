@@ -13,6 +13,7 @@ button.g{background:#333}
 <h1>Pod iPhone test</h1>
 <div id="caps"></div>
 <button id="go">1. Connect a pod</button>
+<button id="nl" class="g">2. Try without login</button>
 <div id="ctl" style="display:none">
 <button data-c="255,0,0">Red</button><button data-c="0,255,0">Green</button><button data-c="0,0,255">Blue</button><button class="g" data-c="">Off</button>
 <button id="rt" class="g">Reaction test</button>
@@ -25,6 +26,7 @@ const COLOR_SVC='50c97bfa-4cb8-4c84-b745-0e58a0280cd6',COLOR_CHR='50c912a2-4cb8-
 const TAP_SVC='50c928bd-4cb8-4c84-b745-0e58a0280cd6',TAP_CHR='50c9727e-4cb8-4c84-b745-0e58a0280cd6';
 const $=s=>document.querySelector(s), out=$('#log');
 const L=(m,c)=>{const d=document.createElement('div');if(c)d.className=c;d.textContent=m;out.appendChild(d)};
+const em=e=>(e&&(e.message||e.name))||String(e);
 const hex=u=>[...u].map(b=>b.toString(16).padStart(2,'0')).join(' ');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function buildAuth(mfr){
@@ -37,19 +39,35 @@ const colorBytes=rgb=>rgb?new Uint8Array([rgb[1],rgb[2],rgb[0]]):new Uint8Array(
 $('#caps').innerHTML='Secure page: <b class="'+(isSecureContext?'ok':'bad')+'">'+isSecureContext+'</b> · navigator.bluetooth: <b class="'+(navigator.bluetooth?'ok':'bad')+'">'+!!navigator.bluetooth+'</b>'+(window.top!==window?' · <b class="bad">inside a frame</b>':'');
 let dev,colorChr,lastWrite=0,rt=null;
 async function write(rgb){try{await colorChr.writeValueWithoutResponse(colorBytes(rgb))}catch(_){await colorChr.writeValueWithResponse(colorBytes(rgb))}lastWrite=performance.now()}
+async function scanFallback(d){
+  if(!navigator.bluetooth.requestLEScan){L('requestLEScan: NOT available','bad');return null}
+  let scan;
+  try{scan=await navigator.bluetooth.requestLEScan({acceptAllAdvertisements:true,keepRepeatedDevices:true})}catch(e){L('requestLEScan error: '+em(e),'bad');return null}
+  L('requestLEScan started, listening 10 s...');
+  return await new Promise(res=>{
+    let n=0;
+    const h=ev=>{n++;const keys=ev.manufacturerData?[...ev.manufacturerData.keys()]:[];
+      if(n<=5)L('scan advert: name='+ev.device.name+' mfr='+JSON.stringify(keys.map(k=>'0x'+k.toString(16))));
+      const dv=ev.manufacturerData&&ev.manufacturerData.get(COMPANY_ID);
+      if(dv&&(ev.device.id===d.id||ev.device.name===d.name)){fin(new Uint8Array(dv.buffer,dv.byteOffset,dv.byteLength))}};
+    const fin=r=>{navigator.bluetooth.removeEventListener('advertisementreceived',h);try{scan.stop()}catch(_){}if(!r)L('Scan saw '+n+' adverts, none with the pod data','bad');res(r)};
+    navigator.bluetooth.addEventListener('advertisementreceived',h);
+    setTimeout(()=>fin(null),10000);
+  });
+}
 async function getMfr(d){
   if(!d.watchAdvertisements){L('watchAdvertisements: NOT available','bad');return null}
   L('watchAdvertisements: available. Waiting for advert (12 s)...');
   const ac=new AbortController();
   return await new Promise(res=>{
-    const t=setTimeout(()=>{L('No advertisement received','bad');res(null)},12000);
+    const t=setTimeout(async()=>{L('No advertisement from watchAdvertisements. Trying requestLEScan...');res(await scanFallback(d))},12000);
     d.addEventListener('advertisementreceived',ev=>{
       const keys=ev.manufacturerData?[...ev.manufacturerData.keys()]:[];
-      L('advert: mfr keys='+JSON.stringify(keys.map(k=>'0x'+k.toString(16)))+' rssi='+ev.rssi);
+      L('advert: name='+ev.name+' uuids='+(ev.uuids||[]).length+' mfr keys='+JSON.stringify(keys.map(k=>'0x'+k.toString(16)))+' rssi='+ev.rssi);
       const dv=ev.manufacturerData&&ev.manufacturerData.get(COMPANY_ID);
       if(dv){clearTimeout(t);ac.abort();res(new Uint8Array(dv.buffer,dv.byteOffset,dv.byteLength))}
     });
-    d.watchAdvertisements({signal:ac.signal}).catch(e=>{L('watchAdvertisements error: '+e.message,'bad')});
+    d.watchAdvertisements({signal:ac.signal}).catch(e=>{L('watchAdvertisements error: '+em(e),'bad')});
   });
 }
 $('#go').onclick=async()=>{
@@ -82,8 +100,17 @@ $('#go').onclick=async()=>{
     dev.addEventListener('gattserverdisconnected',()=>L('DISCONNECTED','bad'));
     L('Ready in '+Math.round(performance.now()-t0)+' ms. Try the colour buttons.','ok');
     $('#ctl').style.display='block';await write([0,255,0]);await sleep(400);await write(null);
-  }catch(e){L('Error: '+e.message,'bad')}
+  }catch(e){L('Error: '+em(e),'bad')}
 };
-document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{const c=b.dataset.c;write(c?c.split(',').map(Number):null).catch(e=>L('write error: '+e.message,'bad'))});
+$('#nl').onclick=async()=>{
+  try{
+    if(!dev)dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[UART_SVC,COLOR_SVC,TAP_SVC,'battery_service']});
+    const server=await dev.gatt.connect();L('GATT connected (no login)');
+    const svcs=await server.getPrimaryServices();L('services: '+svcs.map(x=>x.uuid.slice(0,8)).join(', '));
+    colorChr=await(await server.getPrimaryService(COLOR_SVC)).getCharacteristic(COLOR_CHR);
+    await write([255,0,0]);L('Wrote red without login. Did the pod light up?','ok');$('#ctl').style.display='block';
+  }catch(e){L('Error: '+em(e),'bad')}
+};
+document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{const c=b.dataset.c;write(c?c.split(',').map(Number):null).catch(e=>L('write error: '+em(e),'bad'))});
 $('#rt').onclick=async()=>{rt={n:0,s:[]};L('Tap the red pod 10 times as fast as you can');await write([255,0,0])};
 </script></body></html>
